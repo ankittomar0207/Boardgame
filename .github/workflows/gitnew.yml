@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       image_tag:
-        description: "Docker Hub tag to deploy when deploy_only is ticked else working"
+        description: "Docker Hub tag to deploy when deploy_only is ticked else working fine"
         type: string
         default: "latest"
 
