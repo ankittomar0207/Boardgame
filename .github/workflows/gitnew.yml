@@ -1,123 +1,182 @@
+
 name: CICD Pipeline
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
+
   workflow_dispatch:
     inputs:
       deploy_only:
-        description: "Skip build; deploy existing Docker Hub image only"
+        description: "Skip build; deploy an existing Artifact Registry image"
         type: boolean
         default: false
+
       image_tag:
-        description: "Docker Hub tag to deploy when deploy_only is ticked else working fine"
+        description: "Artifact Registry tag to deploy when deploy_only is selected"
         type: string
         default: "latest"
 
 env:
-  IMAGE: ankittomar0207/boardgame     # Docker Hub repo (username/repo)
-  SERVICE: boardgame-test             # Cloud Run service name (created if missing)
-  REGION: asia-south1                 # Cloud Run region
-  PORT: "8080"                        # port your app listens on
+  IMAGE: asia-south1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/boardgame-repo/boardgame
+  SERVICE: boardgame-test
+  REGION: asia-south1
+  PORT: "8080"
 
 jobs:
+
   build:
-    if: ${{ !inputs.deploy_only }}    # skipped when deploy_only is ticked
+    if: ${{ !inputs.deploy_only }}
     runs-on: ubuntu-24.04
+
     permissions:
       contents: read
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Set up JDK 17
-      uses: ./.github/actions/setup-java
-      with:
-        java-version: '17'
-        
-    - name: Build with Maven
-      run: mvn -B -ntp package --file pom.xml
+      - name: Set up JDK 17
+        uses: ./.github/actions/setup-java
+        with:
+          java-version: '17'
 
-    - uses: actions/upload-artifact@v4
-      with:
-        name: Boardgame
-        path: target/*.jar
+      - name: Build with Maven
+        run: mvn -B -ntp package --file pom.xml
 
-    - name: Install Trivy
-      run: |
-        wget -q https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz
-        tar -xzf trivy_0.74.0_Linux-64bit.tar.gz trivy
-        sudo mv trivy /usr/local/bin/trivy
-        rm trivy_0.74.0_Linux-64bit.tar.gz
-        trivy --version
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Boardgame
+          path: target/*.jar
 
-    - name: Get date for Trivy cache key
-      id: date
-      run: echo "date=$(date +%F)" >> "$GITHUB_OUTPUT"
+      - name: Install Trivy
+        run: |
+          wget -q https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz
+          tar -xzf trivy_0.74.0_Linux-64bit.tar.gz trivy
+          sudo mv trivy /usr/local/bin/trivy
+          rm trivy_0.74.0_Linux-64bit.tar.gz
+          trivy --version
 
-    - name: Cache Trivy DB
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/trivy
-        key: trivy-db-${{ steps.date.outputs.date }}
-        restore-keys: trivy-db-
+      - name: Get date for Trivy cache key
+        id: date
+        run: echo "date=$(date +%F)" >> "$GITHUB_OUTPUT"
 
-    - name: Trivy FS Scan
-      run: |
-        trivy fs --skip-version-check --format table -o trivy-fs-report.txt .
+      - name: Cache Trivy DB
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/trivy
+          key: trivy-db-${{ steps.date.outputs.date }}
+          restore-keys: |
+            trivy-db-
 
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
+      - name: Trivy FS Scan
+        run: |
+          trivy fs --skip-version-check \
+            --format table \
+            -o trivy-fs-report.txt .
 
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v3
 
-    - name: Build Docker Image
-      run: |
-        docker build -t $IMAGE:latest -t $IMAGE:${{ github.sha }} .
+  docker-build:
+    needs: build
+    if: ${{ !inputs.deploy_only }}
+    runs-on: ubuntu-24.04
 
-    - name: Trivy Image Scan
-      run: |
-        trivy image --skip-version-check --format table -o trivy-image-report.txt $IMAGE:latest
+    permissions:
+      contents: read
+      id-token: write
 
-    - name: Login to Docker Hub
-      uses: docker/login-action@v4
-      with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
-    - name: Push Docker Image
-      run: |
-        docker push $IMAGE:latest
-        docker push $IMAGE:${{ github.sha }}
+      - name: Download JAR artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Boardgame
+          path: target/
+
+      - name: Authenticate to GCP (keyless, WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: |
+          gcloud auth configure-docker asia-south1-docker.pkg.dev --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker Image
+        run: |
+          docker build \
+            -t $IMAGE:${{ github.sha }} \
+            -t $IMAGE:latest .
+
+      - name: Trivy Image Scan
+        run: |
+          trivy image \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --format table \
+            $IMAGE:${{ github.sha }}
+
+      - name: Push Docker Image
+        run: |
+          docker push $IMAGE:${{ github.sha }}
+          docker push $IMAGE:latest
+
 
   deploy-cloud-run:
-    needs: build
-    # run after a successful build, or when build was skipped (deploy_only)
-    if: ${{ always() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    needs: [build, docker-build]
+
+    if: >-
+      ${{
+        always() &&
+        (
+          (
+            needs.build.result == 'success' &&
+            needs.docker-build.result == 'success'
+          )
+          ||
+          (
+            inputs.deploy_only &&
+            needs.build.result == 'skipped' &&
+            needs.docker-build.result == 'skipped'
+          )
+        )
+      }}
+
     runs-on: ubuntu-24.04
+
     permissions:
       contents: read
-      id-token: write                 # required for Workload Identity Federation
+      id-token: write
 
     steps:
-    - name: Authenticate to GCP (keyless, WIF)
-      uses: google-github-actions/auth@v2
-      with:
-        workload_identity_provider: ${{ vars.WIF_PROVIDER }}
-        service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+      - name: Authenticate to GCP (keyless, WIF)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
 
-    - name: Set up gcloud
-      uses: google-github-actions/setup-gcloud@v2
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
 
-    - name: Deploy to Cloud Run
-      uses: google-github-actions/deploy-cloudrun@v2
-      with:
-        service: ${{ env.SERVICE }}
-        region: ${{ env.REGION }}
-        # deploy_only -> typed tag; normal run -> the SHA tag just built and pushed
-        image: docker.io/${{ env.IMAGE }}:${{ inputs.deploy_only && inputs.image_tag || github.sha }}
-        flags: --allow-unauthenticated --port=${{ env.PORT }}
+      - name: Deploy to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ env.SERVICE }}
+          region: ${{ env.REGION }}
+          image: ${{ env.IMAGE }}:${{ inputs.deploy_only && inputs.image_tag || github.sha }}
+          flags: --allow-unauthenticated --port=${{ env.PORT }}
 
-    - name: Show service URL
-      run: gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)'
+      - name: Show service URL
+        run: |
+          gcloud run services describe "$SERVICE" \
+            --region "$REGION" \
+            --format='value(status.url)'
