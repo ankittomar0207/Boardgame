@@ -329,7 +329,7 @@ jobs:
         env:
           CANDIDATE_URL: ${{ steps.candidate.outputs.url }}
         run: |
-          HEALTH_URL="${CANDIDATE_URL}/actuator/health"
+          HEALTH_URL="${CANDIDATE_URL}/actuator/wrong-health"
 
           echo "Checking: $HEALTH_URL"
 
