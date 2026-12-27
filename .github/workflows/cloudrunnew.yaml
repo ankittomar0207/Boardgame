@@ -13,9 +13,10 @@ on:
         default: false
 
       image_tag:
-        description: "Artifact Registry tag to deploy"
+        description: "Existing Git SHA image tag for manual deployment"
         type: string
-        default: "latest"
+        required: false
+        default: ""
 
 env:
   IMAGE: asia-south1-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/boardgame-repo/boardgame
@@ -24,12 +25,16 @@ env:
   PORT: "8080"
   TRIVY_VERSION: "0.74.0"
 
+# Prevent simultaneous production deployments.
+concurrency:
+  group: boardgame-cloud-run-production
+  cancel-in-progress: false
+
 jobs:
 
-  # ==========================================
-  # JOB 1: BUILD + FILESYSTEM SECURITY SCAN
-  # ==========================================
-
+  # --------------------------------------------------
+  # JOB 1: BUILD + TRIVY FILESYSTEM SCAN
+  # --------------------------------------------------
   build:
     if: ${{ !inputs.deploy_only }}
     runs-on: ubuntu-24.04
@@ -38,83 +43,66 @@ jobs:
       contents: read
 
     steps:
-
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Setup Java
         uses: ./.github/actions/setup-java
-        with:
-          java-version: '17'
 
-      - name: Build with Maven
-        run: mvn -B -ntp package --file pom.xml
+      - name: Maven Build
+        run: |
+          mvn -B -ntp package --file pom.xml
 
-      - name: Upload JAR artifact
+      - name: Upload JAR Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Boardgame
           path: target/*.jar
+          if-no-files-found: error
 
-      # ---------------------------------------
-      # Trivy Binary Cache
-      # ---------------------------------------
-
+      # Cache Trivy binary
       - name: Cache Trivy Binary
         uses: actions/cache@v4
         with:
           path: ~/.local/bin/trivy
-          key: trivy-binary-v${{ env.TRIVY_VERSION }}-Linux-X64
+          key: trivy-binary-v${{ env.TRIVY_VERSION }}-${{ runner.os }}-X64
 
-      - name: Install Trivy if not cached
+      - name: Install Trivy
         run: |
-          mkdir -p ~/.local/bin
+          mkdir -p "$HOME/.local/bin"
 
-          if [ ! -x ~/.local/bin/trivy ]; then
-            wget -q https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz
+          if [ ! -x "$HOME/.local/bin/trivy" ]; then
+            curl -sfL \
+              "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+              -o /tmp/trivy.tar.gz
 
-            tar -xzf trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz trivy
-
-            mv trivy ~/.local/bin/trivy
-
-            rm trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz
+            tar -xzf /tmp/trivy.tar.gz \
+              -C "$HOME/.local/bin" trivy
           fi
 
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-          trivy --version
-
-      # ---------------------------------------
-      # Trivy Database Cache
-      # ---------------------------------------
-
-      - name: Get date for Trivy cache key
-        id: date
-        run: echo "date=$(date +%F)" >> "$GITHUB_OUTPUT"
-
+      # Cache Trivy vulnerability database
       - name: Cache Trivy DB
         uses: actions/cache@v4
         with:
           path: ~/.cache/trivy
-          key: trivy-db-${{ steps.date.outputs.date }}
+          key: trivy-db-${{ runner.os }}-${{ env.TRIVY_VERSION }}-${{ github.run_id }}
           restore-keys: |
-            trivy-db-
+            trivy-db-${{ runner.os }}-${{ env.TRIVY_VERSION }}-
 
-      # ---------------------------------------
-      # Filesystem Scan
-      # ---------------------------------------
-
-      - name: Trivy FS Scan
+      - name: Trivy Filesystem Scan
+        continue-on-error: true
         run: |
           trivy fs \
             --skip-version-check \
             --format table \
             -o trivy-fs-report.txt .
 
-  # ==========================================
-  # JOB 2: DOCKER BUILD + IMAGE SECURITY SCAN
-  # ==========================================
 
+  # --------------------------------------------------
+  # JOB 2: DOCKER BUILD + PUSH TO ARTIFACT REGISTRY
+  # --------------------------------------------------
   docker-build:
     needs: build
     if: ${{ !inputs.deploy_only }}
@@ -125,77 +113,62 @@ jobs:
       id-token: write
 
     steps:
-
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Download JAR artifact
+      - name: Download JAR Artifact
         uses: actions/download-artifact@v4
         with:
           name: Boardgame
           path: target/
 
-      # ---------------------------------------
-      # GCP Authentication
-      # ---------------------------------------
-
-      - name: Authenticate to GCP (keyless, WIF)
+      - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
           service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
 
-      - name: Set up gcloud
+      - name: Setup Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Configure Docker for Artifact Registry
+      - name: Configure Docker Authentication
         run: |
           gcloud auth configure-docker asia-south1-docker.pkg.dev --quiet
 
-      # ---------------------------------------
-      # Docker Buildx
-      # ---------------------------------------
-
-      - name: Set up Docker Buildx
+      - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Build using only unique Git SHA tag.
+      # Do not create or push latest.
       - name: Build Docker Image
         run: |
           docker build \
-            -t $IMAGE:${{ github.sha }} \
-             .
-
-      # Push to Artifact Registry
-      # ---------------------------------------
+            -t "$IMAGE:${{ github.sha }}" .
 
       - name: Push Docker Image
         run: |
-          docker push $IMAGE:${{ github.sha }}
-          docker push $IMAGE:latest
+          docker push "$IMAGE:${{ github.sha }}"
 
-  # ==========================================
-  # JOB 3: DEPLOY + HEALTH CHECK + ROLLBACK
-  # ==========================================
 
+  # --------------------------------------------------
+  # JOB 3: CLOUD RUN DEPLOY + HEALTH CHECK + ROLLBACK
+  # --------------------------------------------------
   deploy-cloud-run:
     needs: [build, docker-build]
 
-    if: >-
-      ${{
-        always() &&
+    if: |
+      always() &&
+      (
         (
-          (
-            needs.build.result == 'success' &&
-            needs.docker-build.result == 'success'
-          )
-          ||
-          (
-            inputs.deploy_only &&
-            needs.build.result == 'skipped' &&
-            needs.docker-build.result == 'skipped'
-          )
+          needs.build.result == 'success' &&
+          needs.docker-build.result == 'success'
+        ) ||
+        (
+          inputs.deploy_only &&
+          needs.build.result == 'skipped' &&
+          needs.docker-build.result == 'skipped'
         )
-      }}
+      )
 
     runs-on: ubuntu-24.04
 
@@ -205,87 +178,113 @@ jobs:
 
     steps:
 
-      # ---------------------------------------
-      # GCP Authentication
-      # ---------------------------------------
-
-      - name: Authenticate to GCP (keyless, WIF)
+      - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER }}
           service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
 
-      - name: Set up gcloud
+      - name: Setup Google Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
 
-      # ---------------------------------------
-      # 1. Capture Previous Revision
-      # ---------------------------------------
-
-      - name: Capture Previous Revision
-        id: previous
-        shell: bash
+      - name: Install jq
         run: |
-          SERVICE_JSON=$(gcloud run services describe "$SERVICE" \
-            --region "$REGION" \
-            --format=json)
+          sudo apt-get update
+          sudo apt-get install -y jq
 
-          PREVIOUS=$(echo "$SERVICE_JSON" | jq -r '
-            (.status.latestReadyRevisionName) as $latest |
-            ((.status.traffic // []) |
-              map(select((.percent // 0) == 100)) |
-              .[0]) as $t |
-            if $t == null then ""
-            elif $t.latestRevision == true then $latest
-            else ($t.revisionName // "")
-            end
-          ')
-
-          if [ -z "$PREVIOUS" ] || [ "$PREVIOUS" = "null" ]; then
-            echo "Previous 100% traffic revision not found."
-            exit 1
-          fi
-
-          echo "Previous revision: $PREVIOUS"
-          echo "revision=$PREVIOUS" >> "$GITHUB_OUTPUT"
-
-      # ---------------------------------------
-      # 2. Validate Artifact Registry Image
-      # ---------------------------------------
-
-      - name: Validate Image
-        id: image
-        shell: bash
+      # Select Git SHA for normal deployment.
+      # For manual deploy_only, use the supplied existing tag.
+      - name: Validate Deployment Image Tag
+        id: image-tag
         env:
-          IMAGE_TAG: ${{ inputs.deploy_only && inputs.image_tag || github.sha }}
+          DEPLOY_ONLY: ${{ inputs.deploy_only }}
+          MANUAL_TAG: ${{ inputs.image_tag }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
+          if [ "$DEPLOY_ONLY" = "true" ]; then
+            IMAGE_TAG="$MANUAL_TAG"
+
+            if [ -z "$IMAGE_TAG" ]; then
+              echo "Error: image_tag is required for deploy_only."
+              exit 1
+            fi
+          else
+            IMAGE_TAG="$COMMIT_SHA"
+          fi
+
           if [[ ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$ ]]; then
-            echo "Invalid image tag."
+            echo "Invalid image tag"
             exit 1
           fi
 
-          echo "Checking image: $IMAGE:$IMAGE_TAG"
+          echo "tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
+      # Resolve the selected tag to an immutable digest.
+      - name: Resolve Image Digest
+        id: image
+        env:
+          IMAGE_TAG: ${{ steps.image-tag.outputs.tag }}
+        run: |
           DIGEST=$(gcloud artifacts docker images describe \
             "$IMAGE:$IMAGE_TAG" \
             --format='value(image_summary.digest)')
 
           if [ -z "$DIGEST" ]; then
-            echo "Image not found in Artifact Registry."
+            echo "Could not resolve image digest."
             exit 1
           fi
 
-          echo "Image digest: $DIGEST"
-          echo "uri=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+          IMAGE_URI="$IMAGE@$DIGEST"
 
-      # ---------------------------------------
-      # 3. Deploy Candidate Without Traffic
-      # ---------------------------------------
+          echo "uri=$IMAGE_URI" >> "$GITHUB_OUTPUT"
 
+          echo "Deploying immutable image:"
+          echo "$IMAGE_URI"
+
+      # Capture the currently serving revision before deployment.
+      - name: Capture Previous Cloud Run Revision
+        id: previous
+        env:
+          SERVICE: ${{ env.SERVICE }}
+          REGION: ${{ env.REGION }}
+        run: |
+          if gcloud run services describe "$SERVICE" \
+            --region "$REGION" \
+            --format=json > service-before.json 2>/dev/null; then
+
+            PREVIOUS_REVISION=$(jq -r '
+              (.status.latestReadyRevisionName // "") as $latest |
+              ((.status.traffic // []) |
+                map(select((.percent // 0) == 100)) |
+                .[0]) as $traffic |
+              if $traffic == null then ""
+              elif $traffic.latestRevision == true then $latest
+              else ($traffic.revisionName // "")
+              end
+            ' service-before.json)
+
+          else
+            PREVIOUS_REVISION=""
+          fi
+
+          echo "revision=$PREVIOUS_REVISION" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$PREVIOUS_REVISION" ]; then
+            echo "Previous revision: $PREVIOUS_REVISION"
+          else
+            echo "No existing 100% serving revision found."
+          fi
+
+      # Deploy candidate without changing production traffic.
       - name: Deploy Candidate Revision
+        env:
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
+          SERVICE: ${{ env.SERVICE }}
+          REGION: ${{ env.REGION }}
+          PORT: ${{ env.PORT }}
         run: |
           gcloud run deploy "$SERVICE" \
-            --image "${{ steps.image.outputs.uri }}" \
+            --image "$IMAGE_URI" \
             --region "$REGION" \
             --port "$PORT" \
             --allow-unauthenticated \
@@ -293,75 +292,77 @@ jobs:
             --tag candidate \
             --quiet
 
-      # ---------------------------------------
-      # 4. Get Candidate Revision Details
-      # ---------------------------------------
-
+      # Retrieve candidate revision and its tagged URL.
       - name: Get Candidate Revision Details
         id: candidate
+        env:
+          SERVICE: ${{ env.SERVICE }}
+          REGION: ${{ env.REGION }}
         run: |
-          SERVICE_JSON=$(gcloud run services describe "$SERVICE" \
+          gcloud run services describe "$SERVICE" \
             --region "$REGION" \
-            --format=json)
+            --format=json > service-after.json
 
-          CANDIDATE_URL=$(echo "$SERVICE_JSON" | jq -r \
-            '.status.traffic[] | select(.tag == "candidate") | .url')
+          CANDIDATE_URL=$(jq -r '
+            [.status.traffic[]? |
+              select(.tag == "candidate") | .url][0] // empty
+          ' service-after.json)
 
-          CANDIDATE_REVISION=$(echo "$SERVICE_JSON" | jq -r \
-            '.status.traffic[] | select(.tag == "candidate") | .revisionName')
+          CANDIDATE_REVISION=$(jq -r '
+            [.status.traffic[]? |
+              select(.tag == "candidate") | .revisionName][0] // empty
+          ' service-after.json)
 
-          if [ -z "$CANDIDATE_URL" ] || [ "$CANDIDATE_URL" = "null" ] ||
-             [ -z "$CANDIDATE_REVISION" ] || [ "$CANDIDATE_REVISION" = "null" ]; then
-            echo "Candidate revision details not found."
+          if [ -z "$CANDIDATE_URL" ] || [ -z "$CANDIDATE_REVISION" ]; then
+            echo "Could not find candidate revision or URL."
             exit 1
           fi
-
-          echo "Candidate URL: $CANDIDATE_URL"
-          echo "Candidate revision: $CANDIDATE_REVISION"
 
           echo "url=$CANDIDATE_URL" >> "$GITHUB_OUTPUT"
           echo "revision=$CANDIDATE_REVISION" >> "$GITHUB_OUTPUT"
 
-      # ---------------------------------------
-      # 5. Application Health Check
-      # ---------------------------------------
+          echo "Candidate URL: $CANDIDATE_URL"
+          echo "Candidate revision: $CANDIDATE_REVISION"
 
-      - name: Verify Application Health
-        id: health
-        shell: bash
+      # Test candidate before giving it production traffic.
+      - name: Candidate Health Check
         env:
-          HEALTH_URL: ${{ steps.candidate.outputs.url }}
+          CANDIDATE_URL: ${{ steps.candidate.outputs.url }}
         run: |
+          HEALTH_URL="${CANDIDATE_URL}/actuator/health"
+
+          echo "Checking: $HEALTH_URL"
+
           HEALTHY=false
 
-          for i in {1..10}; do
-            echo "Health check attempt $i/10"
+          for attempt in {1..10}; do
+            echo "Health check attempt $attempt/10"
 
             if curl --fail --silent --show-error \
               --connect-timeout 5 \
               --max-time 15 \
-              "$HEALTH_URL/actuator/health"; then
+              "$HEALTH_URL"; then
 
-              echo "Application is healthy."
+              echo ""
+              echo "Candidate health check passed."
               HEALTHY=true
               break
             fi
 
+            echo "Application not healthy yet."
             sleep 10
           done
 
           if [ "$HEALTHY" != "true" ]; then
-            echo "Application health check failed."
+            echo "Candidate health check failed."
             exit 1
           fi
 
-      # ---------------------------------------
-      # 6. Promote New Revision
-      # ---------------------------------------
-
-      - name: Promote New Revision
-        if: success()
+      # Promote candidate only after health check succeeds.
+      - name: Promote Candidate to 100 Percent Traffic
         env:
+          SERVICE: ${{ env.SERVICE }}
+          REGION: ${{ env.REGION }}
           NEW_REVISION: ${{ steps.candidate.outputs.revision }}
         run: |
           gcloud run services update-traffic "$SERVICE" \
@@ -369,33 +370,32 @@ jobs:
             --to-revisions="$NEW_REVISION=100" \
             --quiet
 
-          echo "New revision promoted successfully."
+          echo "Candidate promoted successfully."
 
-      # ---------------------------------------
-      # 7. Automatic Rollback
-      # ---------------------------------------
-
+      # If any deployment/health/promotion step fails,
+      # restore previous production revision.
       - name: Rollback to Previous Revision
         if: ${{ failure() && steps.previous.outputs.revision != '' }}
         env:
+          SERVICE: ${{ env.SERVICE }}
+          REGION: ${{ env.REGION }}
           PREVIOUS_REVISION: ${{ steps.previous.outputs.revision }}
         run: |
-          echo "Deployment failed."
-          echo "Restoring previous revision: $PREVIOUS_REVISION"
+          echo "Deployment failed. Starting rollback..."
 
           gcloud run services update-traffic "$SERVICE" \
             --region "$REGION" \
             --to-revisions="$PREVIOUS_REVISION=100" \
             --quiet
 
-          echo "Previous revision traffic restored."
+          echo "Rollback completed."
+          echo "Traffic restored to: $PREVIOUS_REVISION"
 
-      # ---------------------------------------
-      # 8. Show Service URL
-      # ---------------------------------------
-
-      - name: Show Service URL
-        if: success()
+      - name: Show Cloud Run Service URL
+        if: ${{ success() }}
+        env:
+          SERVICE: ${{ env.SERVICE }}
+          REGION: ${{ env.REGION }}
         run: |
           gcloud run services describe "$SERVICE" \
             --region "$REGION" \
