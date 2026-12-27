@@ -163,7 +163,7 @@ jobs:
         run: |
           docker build \
             -t $IMAGE:${{ github.sha }} \
-            -t $IMAGE:latest .
+             .
 
       # Push to Artifact Registry
       # ---------------------------------------
